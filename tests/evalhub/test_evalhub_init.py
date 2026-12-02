@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import time
 import uuid
 from collections.abc import Iterator
@@ -22,6 +23,7 @@ from utilities.evalhub import (
     EVALHUB_SERVICE_PORT,
     EVALHUB_TENANT_LABEL_KEY,
     EVALHUB_TENANT_LABEL_VALUE,
+    WAIT_INTERVAL,
     api_headers,
     create_namespace,
     create_tenant_identity,
@@ -37,12 +39,13 @@ from utilities.evalhub import (
     wait_for_evalhub_condition,
     wait_for_job,
     wait_for_rollout,
-    wait_for_tenant_rbac,
 )
-from utilities.kube import mint_token
+from utilities.kube import keep_resources, mint_token
 from utilities.model import ModelEndpoint, ensure_model_credentials
 from utilities.portforward import allocate_local_ports, port_forward, release_local_ports
 from utilities.release import release
+
+LOGGER = logging.getLogger(__name__)
 
 pytestmark = pytest.mark.evalhub
 SIZE_LIMIT = "1Gi"
@@ -112,7 +115,7 @@ def test_adapter_benchmark_uses_test_data_size_limit(
     )
     try:
         rbac = client.RbacAuthorizationV1Api(core_client.api_client)
-        wait_for_tenant_rbac(rbac, tenant, sized_instance)
+        # Bind the job and ConfigMap roles directly. Other instances can rewrite the operator bindings.
         grant_tenant_job_access(rbac, tenant, sized_instance)
         seed_tenant_ca(core_client, tenant, instance_tls_cert(core_client, sized_instance))
         identity = create_tenant_identity(core_client, rbac, tenant)
@@ -159,7 +162,7 @@ def test_adapter_benchmark_uses_test_data_size_limit(
                         assert status["state"] not in ("failed", "cancelled"), status
                         if time.monotonic() >= deadline:
                             pytest.fail(f"evaluation {job_id} did not create a Kubernetes Job in {tenant}")
-                        time.sleep(2)
+                        time.sleep(WAIT_INTERVAL)
 
                     assert len(jobs) == 1
                     pod = jobs[0].spec.template.spec
@@ -176,7 +179,10 @@ def test_adapter_benchmark_uses_test_data_size_limit(
                     result = wait_for_job(base_url, headers, job_id, timeout=900)
                     assert result["status"]["state"] == "completed", result["status"]
                 finally:
-                    delete_job(base_url, headers, job_id)
+                    if keep_resources():
+                        LOGGER.warning("Keeping EvalHub job %s and its pod in %s", job_id, tenant)
+                    else:
+                        delete_job(base_url, headers, job_id)
         finally:
             release_local_ports(local_port)
     finally:
